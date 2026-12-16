@@ -1,0 +1,44 @@
+# Fly app for the eve backend. Deployed with this Dockerfile directly
+# (`fly deploy`), not `eve deploy` — `eve deploy` refuses to ship a
+# chatgpt() model at all, since its login is local to this machine, not a
+# deployment (see agent/agent.ts and node_modules/eve/docs/reference/_parts/
+# typescript-api/provider-models.md).
+app = "ai-humanizer-eve"
+primary_region = "sin"
+
+[build]
+
+[env]
+  PORT = "3000"
+  HOST = "0.0.0.0"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = false
+  # Codex refresh tokens are single-use: two machines sharing the login on
+  # the volume below would race to refresh and revoke each other. Keep
+  # exactly one machine running this app, always warm, and never
+  # `fly scale count` it above 1.
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/eve/v1/health"
+
+# Create once with: fly volumes create eve_codex_home --region sin --size 1
+# Then copy this machine's already-logged-in Codex login onto it — see
+# README.md "Deploy to Fly" for the exact fly ssh sftp commands — so the
+# deployed process inherits the existing ChatGPT subscription login instead
+# of needing a fresh device-code sign-in.
+[[mounts]]
+  source = "eve_codex_home"
+  destination = "/data/codex-home"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

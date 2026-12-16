@@ -1,0 +1,15 @@
+node_modules/
+.env
+.env.local
+.env.*.local
+
+# eve/
+eve/.eve/
+eve/.output/
+eve/.nitro/
+
+# web/
+web/.next/
+web/out/
+
+.DS_Store
