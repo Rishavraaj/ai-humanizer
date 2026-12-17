@@ -1,11 +1,15 @@
-import { defineTool } from "eve/tools";
-import { z } from "zod";
-
 // Deterministic heuristic scorer for the 26 "Signs of AI writing" patterns
 // (https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing), the same
-// ruleset the agent's rewrite instructions follow. Pattern self-scoring by
-// the model itself is poorly calibrated; counting concrete regex/phrase
-// hits is reproducible and gives the rewrite loop a real stopping signal.
+// ruleset eve/agent/instructions.md asks the model to apply when rewriting.
+//
+// This runs entirely in Node, with no model call: scoring doesn't need an
+// LLM, and keeping it here (rather than as a tool the eve agent calls) means
+// the agent is never asked to retype the full document as a JSON tool-call
+// argument just to have it scored. For a long document that retyping was
+// slow enough to make the turn look hung, and risked the argument itself
+// getting cut off mid-stream. eve now only ever gets one job per call:
+// "rewrite this text," replying with plain text — see
+// eve/agent/instructions.md and createRewriteSession in eve-client.ts.
 //
 // Each pattern contributes `weight * occurrences`. The total is normalized
 // to "hits per 100 words" so the score doesn't collapse toward 0 on long
@@ -19,6 +23,11 @@ interface Pattern {
   id: string;
   weight: number;
   test: (text: string) => number;
+}
+
+export interface DetectAiResult {
+  score: number;
+  matches: { id: string; count: number }[];
 }
 
 function countMatches(text: string, re: RegExp): number {
@@ -319,32 +328,22 @@ const PATTERNS: Pattern[] = [
   },
 ];
 
-export default defineTool({
-  description:
-    "Score how AI-sounding a text reads (0-100) by counting known AI-writing " +
-    "tells (Wikipedia's 'Signs of AI writing'). 0 means no known tell fired.",
-  inputSchema: z.object({ text: z.string().min(1) }),
-  outputSchema: z.object({
-    score: z.number().int().min(0).max(100),
-    matches: z.array(z.object({ id: z.string(), count: z.number().int() })),
-  }),
-  execute({ text }) {
-    const wordCount = Math.max(1, text.trim().split(/\s+/).length);
-    const matches: { id: string; count: number }[] = [];
-    let weightedHits = 0;
+export function detectAi(text: string): DetectAiResult {
+  const wordCount = Math.max(1, text.trim().split(/\s+/).length);
+  const matches: { id: string; count: number }[] = [];
+  let weightedHits = 0;
 
-    for (const pattern of PATTERNS) {
-      const count = pattern.test(text);
-      if (count > 0) {
-        matches.push({ id: pattern.id, count });
-        weightedHits += pattern.weight * count;
-      }
+  for (const pattern of PATTERNS) {
+    const count = pattern.test(text);
+    if (count > 0) {
+      matches.push({ id: pattern.id, count });
+      weightedHits += pattern.weight * count;
     }
+  }
 
-    const hitsPer100Words = (weightedHits / wordCount) * 100;
-    const score = Math.min(100, Math.round(hitsPer100Words * SCALE));
+  const hitsPer100Words = (weightedHits / wordCount) * 100;
+  const score = Math.min(100, Math.round(hitsPer100Words * SCALE));
 
-    matches.sort((a, b) => b.count - a.count);
-    return { score, matches };
-  },
-});
+  matches.sort((a, b) => b.count - a.count);
+  return { score, matches };
+}

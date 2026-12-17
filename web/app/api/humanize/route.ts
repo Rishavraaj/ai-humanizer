@@ -1,9 +1,5 @@
-import {
-  createHumanizeSession,
-  extractFinalText,
-  streamHumanizeSession,
-  type StreamEvent,
-} from "@/lib/eve-client";
+import { detectAi } from "@/lib/detect-ai";
+import { rewriteOnce } from "@/lib/eve-client";
 
 // No route-config exports here: with `cacheComponents: true` (next.config.ts),
 // both `dynamic` and `runtime` segment configs are rejected at build time.
@@ -11,28 +7,10 @@ import {
 // default, so there's nothing to opt into.
 
 const MAX_INPUT_LENGTH = 20_000;
+const MAX_PASSES = 6;
 
 function sseLine(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-}
-
-/**
- * Pulls a `detect_ai` tool result out of one stream line, if present.
- * `call.settled` facts don't carry the tool name (only `call.requested`
- * does), so this keys off the output shape instead — safe as long as
- * detect_ai is the agent's only tool.
- */
-function detectAiScore(event: StreamEvent): { score: number; matches: string[] } | null {
-  const facts = (event as { facts?: unknown[] }).facts;
-  if (!Array.isArray(facts)) return null;
-  for (const fact of facts) {
-    const f = fact as { type?: string; data?: { outcome?: string; output?: unknown } };
-    if (f.type !== "call.settled" || f.data?.outcome !== "completed") continue;
-    const output = f.data?.output as { score?: number; matches?: { id: string }[] } | undefined;
-    if (typeof output?.score !== "number" || !Array.isArray(output.matches)) continue;
-    return { score: output.score, matches: output.matches.map((m) => m.id) };
-  }
-  return null;
 }
 
 export async function POST(request: Request) {
@@ -62,29 +40,32 @@ export async function POST(request: Request) {
         controller.enqueue(encoder.encode(sseLine(event, data)));
 
       try {
-        const sessionId = await createHumanizeSession(text);
-        send("session", { sessionId });
-
         const iterations: { pass: number; score: number; matches: string[] }[] = [];
-        let finalText: string | null = null;
+        let current = text;
+        let bestScore = Infinity;
+        let best = current;
 
-        for await (const event of streamHumanizeSession(sessionId, abortController.signal)) {
-          const score = detectAiScore(event);
-          if (score) {
-            const iteration = { pass: iterations.length, ...score };
-            iterations.push(iteration);
-            send("progress", iteration);
-            continue;
+        for (let pass = 0; pass <= MAX_PASSES; pass++) {
+          const { score, matches } = detectAi(current);
+          const matchIds = matches.map((m) => m.id);
+          iterations.push({ pass, score, matches: matchIds });
+          send("progress", { pass, score, matches: matchIds });
+
+          if (score < bestScore) {
+            bestScore = score;
+            best = current;
           }
-          const replyText = extractFinalText(event);
-          if (replyText !== null) finalText = replyText;
+          if (score === 0) break;
+
+          // Plateaued: the last two passes didn't lower the score, so another
+          // rewrite would just shuffle words. Stop and keep the best version.
+          if (pass > 0 && iterations[pass].score >= iterations[pass - 1].score) break;
+          if (pass === MAX_PASSES) break;
+
+          current = await rewriteOnce(current, abortController.signal);
         }
 
-        if (finalText !== null) {
-          send("result", { final: finalText, iterations });
-        } else {
-          send("error", { message: "eve ended the session without a final answer" });
-        }
+        send("result", { final: best, iterations });
         send("done", {});
       } catch (error) {
         send("error", { message: error instanceof Error ? error.message : "humanize failed" });
