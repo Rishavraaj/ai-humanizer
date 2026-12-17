@@ -6,14 +6,19 @@ until the score hits 0%.
 - **`eve/`** — backend agent, built on [eve](https://eve.dev) (Vercel's
   durable-agent framework). The model is served off a ChatGPT subscription
   login via the Codex CLI (`chatgpt()` in `agent/agent.ts`), not a metered
-  OpenAI API key. `agent/tools/detect_ai.ts` is a deterministic heuristic
-  scorer over the 26 "Signs of AI writing" patterns
-  ([Wikipedia](https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing));
-  `agent/instructions.md` has the agent call it, rewrite, and call it again
-  until the score is 0 or it hits the iteration cap.
-- **`web/`** — Next.js 16 frontend. `app/api/humanize/route.ts` calls the
-  eve backend server-to-server and relays progress to the browser as
-  Server-Sent Events; `app/humanizer-form.tsx` is the UI.
+  OpenAI API key. It's a stateless one-shot rewrite service: one message in
+  (the current draft), one plain-text reply out (`agent/instructions.md` has
+  the rewrite rules, the 26 "Signs of AI writing" patterns from
+  [Wikipedia](https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing)).
+- **`web/`** — Next.js 16 frontend. `lib/detect-ai.ts` is a deterministic
+  regex scorer over the same 26 patterns — no model call, so it runs
+  directly in the backend. `app/api/humanize/route.ts` owns the
+  detect-rewrite loop (score, call eve to rewrite only when needed, repeat
+  until 0% or the iteration cap) and relays progress to the browser as
+  Server-Sent Events; `app/humanizer-form.tsx` is the UI. Scoring lives here
+  rather than as an eve tool because asking the model to echo the whole
+  document back as a tool-call argument just to score it turned a few-KB
+  input into a slow, truncation-prone round trip.
 
 Both are independent Node projects, each with its own `Dockerfile` and
 `fly.toml`, deployed as two separate Fly apps.
