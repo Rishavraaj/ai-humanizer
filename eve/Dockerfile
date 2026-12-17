@@ -29,8 +29,17 @@ RUN groupadd --system --gid 1001 nodejs \
 RUN npm install --global @openai/codex@0.178.0 && codex --version
 
 WORKDIR /app
-COPY --chown=eve:nodejs package.json package-lock.json ./
+# WORKDIR creates /app as root; the local Workflow world writes
+# .eve/.workflow-data under it at runtime as the eve user, so the directory
+# itself needs to be writable, not just the files copied into it.
+RUN chown eve:nodejs /app
+COPY --chown=eve:nodejs package.json package-lock.json tsconfig.json ./
 RUN npm ci --omit=dev
+# `eve start` looks for the agent/ project source next to .output/, not just
+# the compiled output (node_modules/eve/docs/guides/deployment/self-hosting/
+# index.md: "copy the app source, .output/, and installed dependencies
+# together") — copying only .output fails at boot with "found no agent files".
+COPY --from=build --chown=eve:nodejs /app/agent ./agent
 COPY --from=build --chown=eve:nodejs /app/.output ./.output
 
 # Where the Codex login lives. Created here so a container started without
