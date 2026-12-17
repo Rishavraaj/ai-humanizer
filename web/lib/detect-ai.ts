@@ -9,19 +9,30 @@
 // slow enough to make the turn look hung, and risked the argument itself
 // getting cut off mid-stream. eve now only ever gets one job per call:
 // "rewrite this text," replying with plain text — see
-// eve/agent/instructions.md and createRewriteSession in eve-client.ts.
+// eve/agent/instructions.md and rewriteOnce in eve-client.ts.
 //
-// Each pattern contributes `weight * occurrences`. The total is normalized
-// to "hits per 100 words" so the score doesn't collapse toward 0 on long
-// text, then scaled and capped to 0-100. The scale factor (8) is a tuned
-// constant, not a measured probability: it means roughly one strong tell
-// every 100 words reads as a ~15-25% AI score, and a text dense with tells
-// saturates toward 100.
-const SCALE = 8;
+// Accuracy notes (what changed from a naive "count every regex hit" pass,
+// and why — see the source essay's "When not to act" section):
+//
+// - The source material itself flags several patterns as "weak alone": one
+//   em dash, one hyphenated compound, one instance of passive voice, one
+//   curly quote, or one three-item list proves nothing on its own, and
+//   counting it the same as a repeated pattern produced false positives on
+//   ordinary human prose (a single Oxford-comma triad, one smart-quote from
+//   a word processor). Those patterns now need >= WEAK_ALONE_MIN_COUNT
+//   occurrences before they contribute anything at all.
+// - Repetition no longer scales linearly. A synthetic or degenerate text
+//   that repeats one tell 50 times isn't 50x more "AI-sounding" than one
+//   that has it twice; each pattern's contribution grows with the square
+//   root of its occurrence count, so density still matters but doesn't
+//   saturate the score on repetition alone.
+const WEAK_ALONE_MIN_COUNT = 2;
 
 interface Pattern {
   id: string;
   weight: number;
+  /** Occurrences below this don't count at all (see "weak alone" above). */
+  minCount?: number;
   test: (text: string) => number;
 }
 
@@ -47,6 +58,50 @@ function countPhrases(text: string, phrases: string[]): number {
     }
   }
   return count;
+}
+
+/** Sentences, split on ./!/? followed by whitespace or end of text. */
+function splitSentences(text: string): string[] {
+  return text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function countRepeatedOpenings(text: string): number {
+  const sentences = splitSentences(text);
+  let streak = 1;
+  let hits = 0;
+  for (let i = 1; i < sentences.length; i++) {
+    const prevFirst = sentences[i - 1].split(/\s+/)[0]?.toLowerCase();
+    const curFirst = sentences[i].split(/\s+/)[0]?.toLowerCase();
+    if (prevFirst && curFirst && prevFirst === curFirst) {
+      streak++;
+      if (streak === 3) hits++; // count the streak once, when it reaches 3
+    } else {
+      streak = 1;
+    }
+  }
+  return hits;
+}
+
+function countDecorativeHeadings(text: string): number {
+  const headingLines = text.match(/^#{1,6}\s+.+$/gm) ?? [];
+  let hits = 0;
+  for (const line of headingLines) {
+    const titleCased =
+      /^#{1,6}\s+(?:[A-Z][a-zA-Z'.]*|[Aa]nd|[Oo]f|[Tt]he|[Ii]n|[Oo]n|[Tt]o)(?:\s+(?:[A-Z][a-zA-Z'.]*|and|of|the|in|on|to)){2,}\s*$/.test(
+        line,
+      );
+    const hasEmoji = /\p{Extended_Pictographic}/u.test(line);
+    const hasArrow = /[→➜➔]/.test(line);
+    if (titleCased || hasEmoji || hasArrow) hits++;
+  }
+  // A horizontal rule between every section is the same tell at paragraph
+  // scale; count it only when it recurs, not for one stray "---".
+  const rules = countMatches(text, /^\s*(?:---+|\*\*\*+|___+)\s*$/gm);
+  if (rules >= 2) hits += rules;
+  return hits;
 }
 
 const OVERUSED_AI_WORDS = [
@@ -230,7 +285,7 @@ const PATTERNS: Pattern[] = [
     test: (t) =>
       countMatches(
         t,
-        /\bnot\s+(?:just\s+|only\s+|merely\s+)?[^.,;!?]{1,80}?,?\s*(?:but|it'?s)\b/gi,
+        /\bnot\s+(?:just\s+|only\s+|merely\s+)?[^.,;!?]{1,80}?,?\s*(?:but|it'?s|it\s+is)\b/gi,
       ),
   },
   {
@@ -255,20 +310,56 @@ const PATTERNS: Pattern[] = [
     test: (t) => countPhrases(t, ARGUING_WITH_NO_ONE),
   },
   {
+    id: "repeated_opening",
+    weight: 3,
+    // #7: several sentences in a row starting with the same word.
+    test: countRepeatedOpenings,
+  },
+  {
     id: "forced_triad",
     weight: 2,
-    // Three comma/and-joined short items in a row, a shape AI prose overuses.
-    test: (t) => countMatches(t, /\b(\w+),\s*(\w+),?\s+and\s+(\w+)\b/g),
+    minCount: WEAK_ALONE_MIN_COUNT,
+    // Three comma/and-joined items (each >=3 letters, to skip "a, b, and
+    // c"-style false hits on short function words); one such list is
+    // ordinary writing, several in the same text is the tell.
+    test: (t) =>
+      countMatches(t, /\b([A-Za-z]{3,}),\s*([A-Za-z]{3,}),?\s+and\s+([A-Za-z]{3,})\b/g),
   },
   {
     id: "em_dash",
     weight: 3,
-    test: (t) => countMatches(t, /[–—]|--/g),
+    minCount: WEAK_ALONE_MIN_COUNT,
+    // A single aside normally spends two dashes ("the fix — in three files —
+    // shipped Friday"), which is one rhetorical use, not two. Counting raw
+    // dash characters flagged that single aside as "a text full of them" at
+    // minCount 2. Round the raw count up to the nearest construction instead
+    // (2 dashes -> 1, 4 -> 2) so one aside stays below the threshold and
+    // repeated asides still clear it.
+    test: (t) => Math.ceil(countMatches(t, /[–—]|--/g) / 2),
   },
   {
     id: "stacked_qualifier",
     weight: 2,
+    minCount: WEAK_ALONE_MIN_COUNT,
     test: (t) => countPhrases(t, STACKED_QUALIFIERS),
+  },
+  {
+    id: "hyphenated_pair_after_noun",
+    weight: 2,
+    minCount: WEAK_ALONE_MIN_COUNT,
+    // #10: compound modifier kept hyphenated even after the noun it
+    // describes ("the report is high-quality") instead of dropped ("is
+    // high quality").
+    test: (t) => countMatches(t, /\b(?:is|are|was|were|remains?|seems?)\s+[a-z]+-[a-z]+\b/gi),
+  },
+  {
+    id: "passive_voice",
+    weight: 1,
+    minCount: WEAK_ALONE_MIN_COUNT,
+    // #11: rough passive-voice detector (be-verb + past participle). Weak
+    // and noisy by design — plenty of legitimate passive voice exists — so
+    // it only contributes once it recurs.
+    test: (t) => countMatches(t, /\b(?:is|are|was|were|been|being)\s+\w+ed\b/gi),
   },
   {
     id: "overused_ai_word",
@@ -283,6 +374,7 @@ const PATTERNS: Pattern[] = [
   {
     id: "vague_connection",
     weight: 1,
+    minCount: WEAK_ALONE_MIN_COUNT,
     test: (t) => countPhrases(t, VAGUE_CONNECTION),
   },
   { id: "ing_rider", weight: 2, test: (t) => countPhrases(t, ING_RIDERS) },
@@ -299,6 +391,7 @@ const PATTERNS: Pattern[] = [
   {
     id: "avoiding_is_are_has",
     weight: 1,
+    minCount: WEAK_ALONE_MIN_COUNT,
     test: (t) => countPhrases(t, AVOIDING_IS_ARE_HAS),
   },
   {
@@ -307,8 +400,16 @@ const PATTERNS: Pattern[] = [
     test: (t) => countMatches(t, /\*\*[^*\n]+\*\*\s*:/g),
   },
   {
+    id: "decorative_heading",
+    weight: 2,
+    // #20: Title Case / emoji / arrow headings, or a horizontal rule
+    // recurring between sections.
+    test: countDecorativeHeadings,
+  },
+  {
     id: "curly_quotes",
     weight: 1,
+    minCount: WEAK_ALONE_MIN_COUNT,
     test: (t) => countMatches(t, /[“”]/g),
   },
   {
@@ -328,6 +429,12 @@ const PATTERNS: Pattern[] = [
   },
 ];
 
+// Tuned so one strong, isolated tell (e.g. a single chatbot-residue phrase)
+// in ~50 words reads as a clear but non-saturating score, and a text with
+// several distinct tells reaches the 70-100 range. Not a measured
+// probability — see the file header for the scoring shape this scales.
+const SCALE = 11;
+
 export function detectAi(text: string): DetectAiResult {
   const wordCount = Math.max(1, text.trim().split(/\s+/).length);
   const matches: { id: string; count: number }[] = [];
@@ -335,9 +442,9 @@ export function detectAi(text: string): DetectAiResult {
 
   for (const pattern of PATTERNS) {
     const count = pattern.test(text);
-    if (count > 0) {
+    if (count > 0 && count >= (pattern.minCount ?? 1)) {
       matches.push({ id: pattern.id, count });
-      weightedHits += pattern.weight * count;
+      weightedHits += pattern.weight * Math.sqrt(count);
     }
   }
 
