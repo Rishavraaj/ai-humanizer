@@ -60,31 +60,6 @@ function countPhrases(text: string, phrases: string[]): number {
   return count;
 }
 
-/** Sentences, split on ./!/? followed by whitespace or end of text. */
-function splitSentences(text: string): string[] {
-  return text
-    .split(/(?<=[.!?])\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function countRepeatedOpenings(text: string): number {
-  const sentences = splitSentences(text);
-  let streak = 1;
-  let hits = 0;
-  for (let i = 1; i < sentences.length; i++) {
-    const prevFirst = sentences[i - 1].split(/\s+/)[0]?.toLowerCase();
-    const curFirst = sentences[i].split(/\s+/)[0]?.toLowerCase();
-    if (prevFirst && curFirst && prevFirst === curFirst) {
-      streak++;
-      if (streak === 3) hits++; // count the streak once, when it reaches 3
-    } else {
-      streak = 1;
-    }
-  }
-  return hits;
-}
-
 function countDecorativeHeadings(text: string): number {
   const headingLines = text.match(/^#{1,6}\s+.+$/gm) ?? [];
   let hits = 0;
@@ -206,11 +181,13 @@ const ING_RIDERS = [
   "underscoring",
   "emphasizing",
   "symbolizing",
-  "contributing to",
   "cultivating",
   "fostering",
   "encompassing",
   "showcasing",
+  // "contributing to" was here but is too generic a phrase on its own
+  // ("understanding of what is contributing to her anxiety" is ordinary
+  // writing, not a decorative rider) to mean anything as a bare match.
 ];
 
 const SALES_LANGUAGE = [
@@ -282,11 +259,18 @@ const PATTERNS: Pattern[] = [
   {
     id: "not_x_but_y",
     weight: 5,
+    // The emphasis marker (just/only/merely) is what separates the
+    // inflationary tell ("not just a tool, but a game-changer") from
+    // ordinary coordination ("not to jump in with solutions, but to let
+    // clients tell their stories") — making it optional matched the latter
+    // too. The second alternative catches the explicit repeated-contrast
+    // form even without a marker, since the repetition itself is the tell
+    // ("it's not X, it's Y").
     test: (t) =>
       countMatches(
         t,
-        /\bnot\s+(?:just\s+|only\s+|merely\s+)?[^.,;!?]{1,80}?,?\s*(?:but|it'?s|it\s+is)\b/gi,
-      ),
+        /\bnot\s+(?:just|only|merely)\s+[^.,;!?]{1,80}?,?\s*(?:but|it'?s|it\s+is)\b/gi,
+      ) + countMatches(t, /\bit'?s\s+not\s+[^.,;!?]{1,60}?,\s*it'?s\s+[^.,;!?]{1,60}\b/gi),
   },
   {
     id: "one_line_closer",
@@ -309,22 +293,17 @@ const PATTERNS: Pattern[] = [
     weight: 3,
     test: (t) => countPhrases(t, ARGUING_WITH_NO_ONE),
   },
-  {
-    id: "repeated_opening",
-    weight: 3,
-    // #7: several sentences in a row starting with the same word.
-    test: countRepeatedOpenings,
-  },
-  {
-    id: "forced_triad",
-    weight: 2,
-    minCount: WEAK_ALONE_MIN_COUNT,
-    // Three comma/and-joined items (each >=3 letters, to skip "a, b, and
-    // c"-style false hits on short function words); one such list is
-    // ordinary writing, several in the same text is the tell.
-    test: (t) =>
-      countMatches(t, /\b([A-Za-z]{3,}),\s*([A-Za-z]{3,}),?\s+and\s+([A-Za-z]{3,})\b/g),
-  },
+  // Deliberately not scored (and removed after shipping them): repeated
+  // sentence openings, forced triads, and passive voice. All three turned
+  // out to fire constantly on genuinely human, well-written formal text —
+  // a clinical case report scored at length showed 10 "forced triads" that
+  // were just ordinary three-item enumerations ("thoughts, feelings and
+  // responses"), 20 passive-voice hits expected in that register ("was
+  // used", "was encouraged"), and 3 "repeated openings" that were just
+  // normal topic continuity ("The client...", "The client...", "She...").
+  // Telling a genuine rhetorical triad or an AI's default passive voice
+  // apart from ordinary formal writing needs semantic judgment a regex
+  // can't make; counting them only punished legitimate long-form writing.
   {
     id: "em_dash",
     weight: 3,
@@ -353,17 +332,12 @@ const PATTERNS: Pattern[] = [
     test: (t) => countMatches(t, /\b(?:is|are|was|were|remains?|seems?)\s+[a-z]+-[a-z]+\b/gi),
   },
   {
-    id: "passive_voice",
-    weight: 1,
-    minCount: WEAK_ALONE_MIN_COUNT,
-    // #11: rough passive-voice detector (be-verb + past participle). Weak
-    // and noisy by design — plenty of legitimate passive voice exists — so
-    // it only contributes once it recurs.
-    test: (t) => countMatches(t, /\b(?:is|are|was|were|been|being)\s+\w+ed\b/gi),
-  },
-  {
     id: "overused_ai_word",
     weight: 2,
+    minCount: WEAK_ALONE_MIN_COUNT,
+    // The source material notes models use these "especially in groups" —
+    // a single formal-register word like "interplay" or "enhance" in an
+    // academic or clinical document is normal vocabulary, not a tell.
     test: (t) => countPhrases(t, OVERUSED_AI_WORDS),
   },
   {
@@ -377,7 +351,12 @@ const PATTERNS: Pattern[] = [
     minCount: WEAK_ALONE_MIN_COUNT,
     test: (t) => countPhrases(t, VAGUE_CONNECTION),
   },
-  { id: "ing_rider", weight: 2, test: (t) => countPhrases(t, ING_RIDERS) },
+  {
+    id: "ing_rider",
+    weight: 2,
+    minCount: WEAK_ALONE_MIN_COUNT,
+    test: (t) => countPhrases(t, ING_RIDERS),
+  },
   {
     id: "sales_language",
     weight: 3,
