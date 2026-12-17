@@ -1,6 +1,6 @@
 import {
   createHumanizeSession,
-  extractHumanizeResult,
+  extractFinalText,
   streamHumanizeSession,
   type StreamEvent,
 } from "@/lib/eve-client";
@@ -16,20 +16,21 @@ function sseLine(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-/** Pulls a `detect_ai` tool result out of one stream line, if present. */
+/**
+ * Pulls a `detect_ai` tool result out of one stream line, if present.
+ * `call.settled` facts don't carry the tool name (only `call.requested`
+ * does), so this keys off the output shape instead — safe as long as
+ * detect_ai is the agent's only tool.
+ */
 function detectAiScore(event: StreamEvent): { score: number; matches: string[] } | null {
   const facts = (event as { facts?: unknown[] }).facts;
   if (!Array.isArray(facts)) return null;
   for (const fact of facts) {
-    const f = fact as {
-      type?: string;
-      data?: { capability?: { name?: string }; outcome?: string; output?: unknown };
-    };
-    if (f.type !== "call.settled") continue;
-    if (f.data?.capability?.name !== "detect_ai" && f.data?.outcome !== "completed") continue;
+    const f = fact as { type?: string; data?: { outcome?: string; output?: unknown } };
+    if (f.type !== "call.settled" || f.data?.outcome !== "completed") continue;
     const output = f.data?.output as { score?: number; matches?: { id: string }[] } | undefined;
-    if (typeof output?.score !== "number") continue;
-    return { score: output.score, matches: (output.matches ?? []).map((m) => m.id) };
+    if (typeof output?.score !== "number" || !Array.isArray(output.matches)) continue;
+    return { score: output.score, matches: output.matches.map((m) => m.id) };
   }
   return null;
 }
@@ -64,17 +65,25 @@ export async function POST(request: Request) {
         const sessionId = await createHumanizeSession(text);
         send("session", { sessionId });
 
-        let pass = 0;
+        const iterations: { pass: number; score: number; matches: string[] }[] = [];
+        let finalText: string | null = null;
+
         for await (const event of streamHumanizeSession(sessionId, abortController.signal)) {
           const score = detectAiScore(event);
           if (score) {
-            send("progress", { pass: pass++, ...score });
+            const iteration = { pass: iterations.length, ...score };
+            iterations.push(iteration);
+            send("progress", iteration);
             continue;
           }
-          const result = extractHumanizeResult(event);
-          if (result) {
-            send("result", result);
-          }
+          const replyText = extractFinalText(event);
+          if (replyText !== null) finalText = replyText;
+        }
+
+        if (finalText !== null) {
+          send("result", { final: finalText, iterations });
+        } else {
+          send("error", { message: "eve ended the session without a final answer" });
         }
         send("done", {});
       } catch (error) {

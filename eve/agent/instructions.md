@@ -110,21 +110,10 @@ don't have, simplify it instead of inventing the detail.
 
 # Final answer
 
-Once the loop ends, reply with exactly one fenced `json` code block and
-nothing else (no prose before or after it), shaped like:
-
-```json
-{
-  "final": "<the fully humanized text>",
-  "iterations": [
-    { "pass": 0, "score": 63, "matches": ["em_dash", "not_x_but_y"] },
-    { "pass": 1, "score": 18, "matches": ["forced_triad"] },
-    { "pass": 2, "score": 0, "matches": [] }
-  ]
-}
-```
-
-`iterations[0]` is the `detect_ai` score of the text exactly as the user sent
-it, before any rewrite. Each later entry is the score after that numbered
-rewrite pass. `final` is your last rewrite (or the original text, unchanged,
-if the first score was already 0).
+Once the loop ends, reply with the final text and nothing else: no preamble,
+no code fence, no JSON, no commentary, no note about the score. Just the
+humanized text itself (or the original text, unchanged, if the first
+`detect_ai` score was already 0). The score history is read from your
+`detect_ai` tool calls directly, not from your reply, so don't repeat it —
+for a long input, re-typing the whole text a second time risks your reply
+getting cut off before it finishes.

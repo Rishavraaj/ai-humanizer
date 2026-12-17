@@ -3,17 +3,6 @@
 // project). Only ever called from a Next.js server route, never the
 // browser: the Basic-auth secret below must not reach the client bundle.
 
-export interface Iteration {
-  pass: number;
-  score: number;
-  matches: string[];
-}
-
-export interface HumanizeResult {
-  final: string;
-  iterations: Iteration[];
-}
-
 interface EveConfig {
   baseUrl: string;
   basicAuthPassword: string;
@@ -97,27 +86,25 @@ export async function* streamHumanizeSession(
   }
 }
 
-/** Extracts the agent's final `{ final, iterations }` JSON block, if present. */
-export function extractHumanizeResult(event: StreamEvent): HumanizeResult | null {
+/**
+ * Extracts the agent's final reply text from one stream line, if present.
+ * Per agent/instructions.md, the agent's only text reply in a turn is its
+ * final humanized text, sent plain (no JSON wrapper) specifically so a long
+ * input's reply can't get cut off mid-parse — the score history comes from
+ * `detect_ai` tool-call events instead (see detectAiScore in the humanize
+ * route), not from this text.
+ */
+export function extractFinalText(event: StreamEvent): string | null {
   const facts = (event as { facts?: unknown[] }).facts;
   if (!Array.isArray(facts)) return null;
 
   for (const fact of facts) {
-    const data = (fact as { type?: string; data?: unknown }).data as
+    if ((fact as { type?: string }).type !== "content.completed") continue;
+    const data = (fact as { data?: unknown }).data as
       | { kind?: string; value?: string }
       | undefined;
-    if ((fact as { type?: string }).type !== "content.completed") continue;
-    if (!data || data.kind !== "text" || typeof data.value !== "string") continue;
-
-    const match = data.value.match(/```json\s*([\s\S]*?)```/);
-    const jsonText = match ? match[1] : data.value;
-    try {
-      const parsed = JSON.parse(jsonText) as Partial<HumanizeResult>;
-      if (typeof parsed.final === "string" && Array.isArray(parsed.iterations)) {
-        return parsed as HumanizeResult;
-      }
-    } catch {
-      // Not the final structured answer; keep scanning other facts.
+    if (data && data.kind === "text" && typeof data.value === "string") {
+      return data.value;
     }
   }
   return null;
